@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>MoarConics</AssemblyName>
+    <RootNamespace>MoarConics</RootNamespace>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+
+    <KspUseCore>true</KspUseCore>
+    <KspUseUnityExtras>false</KspUseUnityExtras>
+    <KspUseHarmony>true</KspUseHarmony>
+    <KspUseKspBurst>false</KspUseKspBurst>
+    <KspUsePublicizer>false</KspUsePublicizer>
+    <KspDevVerifyOutput>true</KspDevVerifyOutput>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MoarConics.Burst\MoarConics.Burst.csproj">
+      <Private>false</Private>
+    </ProjectReference>
+    <Reference Include="Unity.Burst">
+      <HintPath>$(KspGameDataDir)000_KSPBurst\Plugins\Unity.Burst.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.Collections">
+      <HintPath>$(KspGameDataDir)000_KSPBurst\Plugins\Unity.Collections.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.Mathematics">
+      <HintPath>$(KspGameDataDir)000_KSPBurst\Plugins\Unity.Mathematics.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
