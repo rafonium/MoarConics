@@ -16,6 +16,12 @@ namespace MoarConics
 
         private Rect windowRect = new Rect(520f, 80f, 445f, 395f);
         private bool stylesInitialized;
+        private GUISkin matteSkin;
+        private Texture2D texPopupBg;
+        private Texture2D texWellBg;
+        private Texture2D texSurface1;
+        private Texture2D texSurface2;
+        private Texture2D texAccentFill;
         private GUIStyle headerStyle;
         private GUIStyle badgeActiveStyle;
         private GUIStyle badgeFallbackStyle;
@@ -47,12 +53,23 @@ namespace MoarConics
                 return;
 
             EnsureStyles();
+            GUISkin prevSkin = GUI.skin;
+            GUI.skin = matteSkin;
             windowRect = GUILayout.Window(
                 WindowId,
                 windowRect,
                 DrawWindow,
                 "MoarConics — Burst Performance Telemetry (Alt+Shift+C)",
-                HighLogic.Skin.window);
+                matteSkin.window);
+            GUI.skin = prevSkin;
+        }
+
+        private static Texture2D MakeSolidTex(Color c)
+        {
+            var t = new Texture2D(1, 1, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+            t.SetPixel(0, 0, c);
+            t.Apply();
+            return t;
         }
 
         private void EnsureStyles()
@@ -60,14 +77,50 @@ namespace MoarConics
             if (stylesInitialized)
                 return;
 
-            headerStyle = new GUIStyle(HighLogic.Skin.label) { fontStyle = FontStyle.Bold };
-            badgeActiveStyle = new GUIStyle(HighLogic.Skin.label) { fontStyle = FontStyle.Bold };
-            badgeActiveStyle.normal.textColor = new Color(0.45f, 0.95f, 0.55f);
+            texPopupBg = MakeSolidTex(new Color(0.055f, 0.071f, 0.094f, 0.97f));
+            texWellBg = MakeSolidTex(new Color(0.020f, 0.027f, 0.039f, 1.00f));
+            texSurface1 = MakeSolidTex(new Color(0.075f, 0.094f, 0.133f, 1.00f));
+            texSurface2 = MakeSolidTex(new Color(0.110f, 0.141f, 0.196f, 1.00f));
+            texAccentFill = MakeSolidTex(new Color(0.100f, 0.255f, 0.355f, 1.00f));
 
-            badgeFallbackStyle = new GUIStyle(HighLogic.Skin.label) { fontStyle = FontStyle.Bold };
-            badgeFallbackStyle.normal.textColor = new Color(1.0f, 0.75f, 0.35f);
+            Color fg = new Color(0.957f, 0.969f, 0.980f, 1f);
+            Color fg2 = new Color(0.780f, 0.820f, 0.875f, 1f);
 
-            monoStyle = new GUIStyle(HighLogic.Skin.label) { fontSize = 11, wordWrap = false };
+            matteSkin = Object.Instantiate(HighLogic.Skin);
+            matteSkin.hideFlags = HideFlags.HideAndDontSave;
+
+            matteSkin.window = new GUIStyle(HighLogic.Skin.window) { border = new RectOffset(0, 0, 0, 0) };
+            matteSkin.window.normal.background = texPopupBg;
+            matteSkin.window.onNormal.background = texPopupBg;
+            matteSkin.window.normal.textColor = fg;
+            matteSkin.window.onNormal.textColor = fg;
+
+            matteSkin.box = new GUIStyle(HighLogic.Skin.box) { border = new RectOffset(0, 0, 0, 0) };
+            matteSkin.box.normal.background = texWellBg;
+            matteSkin.box.normal.textColor = fg2;
+
+            matteSkin.button = new GUIStyle(HighLogic.Skin.button) { border = new RectOffset(0, 0, 0, 0) };
+            matteSkin.button.normal.background = texSurface1;
+            matteSkin.button.hover.background = texSurface2;
+            matteSkin.button.active.background = texAccentFill;
+            matteSkin.button.onNormal.background = texAccentFill;
+            matteSkin.button.onHover.background = texAccentFill;
+            matteSkin.button.normal.textColor = fg2;
+            matteSkin.button.hover.textColor = fg;
+            matteSkin.button.active.textColor = fg;
+
+            matteSkin.label = new GUIStyle(HighLogic.Skin.label);
+            matteSkin.label.normal.textColor = fg2;
+
+            headerStyle = new GUIStyle(matteSkin.label) { fontStyle = FontStyle.Bold };
+            headerStyle.normal.textColor = fg;
+            badgeActiveStyle = new GUIStyle(matteSkin.label) { fontStyle = FontStyle.Bold };
+            badgeActiveStyle.normal.textColor = new Color(0.133f, 0.773f, 0.369f);
+
+            badgeFallbackStyle = new GUIStyle(matteSkin.label) { fontStyle = FontStyle.Bold };
+            badgeFallbackStyle.normal.textColor = new Color(0.961f, 0.620f, 0.043f);
+
+            monoStyle = new GUIStyle(matteSkin.label) { fontSize = 11, wordWrap = false };
             stylesInitialized = true;
         }
 
@@ -121,6 +174,59 @@ namespace MoarConics
             if (GUILayout.Button(settings.SoiSolverMode == SoiSolverPreference.Conic ? "[Conic]" : "Conic"))
                 settings.SoiSolverMode = SoiSolverPreference.Conic;
             GUILayout.EndHorizontal();
+
+            GUILayout.Space(6f);
+            GUILayout.Label("Vector Orbit Lines Overhaul (1-Draw-Call AA Renderer):", headerStyle);
+
+            bool prevVec = settings.EnableVectorOrbitLines;
+            settings.EnableVectorOrbitLines = GUILayout.Toggle(settings.EnableVectorOrbitLines, " Replace Stock Orbit Lines (Map + Tracking Station)");
+            if (settings.EnableVectorOrbitLines != prevVec)
+                settings.NotifyVisualChanged();
+
+            if (settings.EnableVectorOrbitLines)
+            {
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button($"Theme: {settings.OrbitTheme}"))
+                {
+                    settings.OrbitTheme = (OrbitLineTheme)(((int)settings.OrbitTheme + 1) % 3);
+                    settings.NotifyVisualChanged();
+                }
+                if (GUILayout.Button($"Mnv: {settings.ManeuverLineStyle}"))
+                {
+                    settings.ManeuverLineStyle = (OrbitManeuverStyle)(((int)settings.ManeuverLineStyle + 1) % 3);
+                    settings.NotifyVisualChanged();
+                }
+                if (GUILayout.Button($"FB: {settings.FiniteBurnDisplayMode}"))
+                {
+                    settings.FiniteBurnDisplayMode = (OrbitFiniteBurnMode)(((int)settings.FiniteBurnDisplayMode + 1) % 3);
+                    settings.NotifyVisualChanged();
+                }
+                if (GUILayout.Button($"Perf: {settings.OrbitPerf}"))
+                {
+                    settings.OrbitPerf = (OrbitPerfMode)(((int)settings.OrbitPerf + 1) % 2);
+                    settings.NotifyVisualChanged();
+                }
+                GUILayout.EndHorizontal();
+
+                GUILayout.BeginHorizontal();
+                bool prevFade = settings.OrbitDirectionalFade;
+                bool prevAtmo = settings.OrbitAtmoHandoff;
+                bool prevGizmo = settings.OrbitCalmGizmo;
+                settings.OrbitDirectionalFade = GUILayout.Toggle(settings.OrbitDirectionalFade, " DirFade");
+                settings.OrbitAtmoHandoff = GUILayout.Toggle(settings.OrbitAtmoHandoff, " AtmoClip");
+                settings.OrbitEdgeOnClickFix = GUILayout.Toggle(settings.OrbitEdgeOnClickFix, " EdgeClick");
+                settings.OrbitSmartSnap = GUILayout.Toggle(settings.OrbitSmartSnap, " AltSnap");
+                settings.OrbitCalmGizmo = GUILayout.Toggle(settings.OrbitCalmGizmo, " CalmGizmo");
+                if (settings.OrbitDirectionalFade != prevFade || settings.OrbitAtmoHandoff != prevAtmo || settings.OrbitCalmGizmo != prevGizmo)
+                    settings.NotifyVisualChanged();
+                GUILayout.EndHorizontal();
+
+                GUILayout.Label(
+                    $"Orbit Mesh: {(MoarConicsStats.OrbitRendererActive ? "1 DC" : "IDLE")} | " +
+                    $"Orbits: {MoarConicsStats.OrbitRenderedCount} (culled {MoarConicsStats.OrbitCulledCount}) | " +
+                    $"Verts: {MoarConicsStats.OrbitVertexCount:N0} | Last: {MoarConicsStats.OrbitLastRebuildMs:F2} ms",
+                    monoStyle);
+            }
 
             GUILayout.Space(8f);
             GUILayout.Label("Live Solver Telemetry (avg us/call while open):", headerStyle);

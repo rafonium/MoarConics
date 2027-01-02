@@ -51,6 +51,24 @@ namespace MoarConics
                 return;
 
             Snapshot snap = Capture(solver, selectedIndex);
+            PushUndo(snap);
+        }
+
+        public void RecordExplicitSnapshot(Vessel v, NodeRecord[] records, int count, int selectedIndex)
+        {
+            EnsureVessel(v);
+            if (records == null || count < 0)
+                return;
+
+            NodeRecord[] copy = new NodeRecord[count];
+            for (int i = 0; i < count; i++)
+                copy[i] = records[i];
+
+            PushUndo(new Snapshot { Nodes = copy, SelectedIndex = selectedIndex });
+        }
+
+        private void PushUndo(Snapshot snap)
+        {
             if (undoStack.Count >= MaxDepth)
                 undoStack.RemoveAt(0);
             undoStack.Add(snap);

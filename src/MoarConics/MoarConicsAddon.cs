@@ -18,10 +18,12 @@ namespace MoarConics
         private MoarConicsSettings settings;
         private PatchedConicsBridge conicsBridge;
         private HarmonyOptionalBridge harmonyBridge;
+        private TrajectoriesHandoffBridge trajBridge;
+        private OrbitClickEnhancer clickEnhancer;
         private ManeuverNodeTools tools;
         private MoarConicsWindow telemetryWindow;
         private ManeuverWorkbenchWindow workbenchWindow;
-        private FiniteBurnMapOverlay mapOverlay;
+        private VectorOrbitRenderer orbitRenderer;
         private ApplicationLauncherButton toolbarButton;
         private Texture2D toolbarIcon;
         private bool externalUiManaged;
@@ -30,6 +32,7 @@ namespace MoarConics
         internal PatchedConicsBridge ConicsBridge => conicsBridge;
         internal HarmonyOptionalBridge HarmonyBridge => harmonyBridge;
         internal ManeuverNodeTools Tools => tools;
+        internal OrbitClickEnhancer ClickEnhancer => clickEnhancer;
 
         internal bool ExternalUiManaged
         {
@@ -85,6 +88,10 @@ namespace MoarConics
                 harmonyBridge = new HarmonyOptionalBridge();
                 harmonyBridge.Install(settings);
 
+                trajBridge = new TrajectoriesHandoffBridge();
+                clickEnhancer = new OrbitClickEnhancer(settings);
+                clickEnhancer.Install();
+
                 tools = new ManeuverNodeTools(settings, conicsBridge);
                 telemetryWindow = new MoarConicsWindow(settings, conicsBridge, harmonyBridge);
                 workbenchWindow = new ManeuverWorkbenchWindow(settings, tools);
@@ -92,6 +99,8 @@ namespace MoarConics
                 GameEvents.onGameSceneLoadRequested.Add(OnSceneLoadRequested);
                 GameEvents.onFlightReady.Add(OnFlightReady);
                 GameEvents.onVesselChange.Add(OnVesselChange);
+                GameEvents.onStageActivate.Add(OnStageActivate);
+                GameEvents.onVesselWasModified.Add(OnVesselWasModified);
                 GameEvents.onGUIApplicationLauncherReady.Add(RegisterToolbarButton);
                 GameEvents.onGUIApplicationLauncherUnreadifying.Add(UnregisterToolbarButton);
 
@@ -106,11 +115,12 @@ namespace MoarConics
                     : "Conic";
 
                 Debug.Log(
-                    "[MoarConics] Wernher's AVX2 Slide Rule v0.5 ONLINE! " +
+                    "[MoarConics] Wernher's AVX2 Slide Rule v0.7 ONLINE! " +
                     $"BurstLLVM={allBurst} | SOI={settings.SoiSolverMode}->{soiDesc} | " +
+                    $"VectorOrbits={settings.EnableVectorOrbitLines} (Hook={harmonyBridge.OrbitSuppressionPatched}, Theme={settings.OrbitTheme}, Style={settings.ManeuverLineStyle}, FB={settings.FiniteBurnDisplayMode}) | " +
                     $"NextCloseAppr={harmonyBridge.NextCloseApproachPatched} | " +
                     $"MechJebPorkchop={harmonyBridge.MechJebPorkchopPatched} | " +
-                    "Workbench: Alt+Shift+M | Perf: Alt+Shift+C");
+                    $"MechJebIgnition={harmonyBridge.MechJebIgnitionPatched}");
             }
             catch (Exception ex)
             {
@@ -133,29 +143,43 @@ namespace MoarConics
 
         private void OnVesselChange(Vessel v)
         {
+            tools?.CancelPreview();
             tools?.InvalidateCaches();
             tools?.ApplyDefaultPatchLimitIfConfigured(v);
         }
 
+        private void OnStageActivate(int stage)
+        {
+            tools?.InvalidateCaches();
+        }
+
+        private void OnVesselWasModified(Vessel v)
+        {
+            if (v != null && v == FlightGlobals.ActiveVessel)
+                tools?.InvalidateCaches();
+        }
+
         private void AttachMapOverlay()
         {
-            if (mapOverlay != null)
+            if (orbitRenderer != null)
                 return;
             if (PlanetariumCamera.Camera == null)
                 return;
 
-            mapOverlay = PlanetariumCamera.Camera.gameObject.GetComponent<FiniteBurnMapOverlay>();
-            if (mapOverlay == null)
-                mapOverlay = PlanetariumCamera.Camera.gameObject.AddComponent<FiniteBurnMapOverlay>();
-            mapOverlay.Bind(tools, settings);
+            orbitRenderer = PlanetariumCamera.Camera.gameObject.GetComponent<VectorOrbitRenderer>();
+            if (orbitRenderer == null)
+                orbitRenderer = PlanetariumCamera.Camera.gameObject.AddComponent<VectorOrbitRenderer>();
+            orbitRenderer.Bind(tools, settings, trajBridge, clickEnhancer);
         }
 
         private void DetachMapOverlay()
         {
-            if (mapOverlay != null)
+            OrbitSuppressionPatches.RendererReady = false;
+            OrbitSuppressionPatches.ClearFrameData();
+            if (orbitRenderer != null)
             {
-                Destroy(mapOverlay);
-                mapOverlay = null;
+                Destroy(orbitRenderer);
+                orbitRenderer = null;
             }
         }
 
@@ -246,18 +270,43 @@ namespace MoarConics
 
             if (HighLogic.LoadedSceneIsFlight)
             {
-                if (mapOverlay == null && settings != null && settings.ShowFiniteBurnGhost && MapView.MapIsEnabled)
+                Vessel v = FlightGlobals.ActiveVessel;
+                tools?.TickStockGizmoUndoTracker(v);
+
+                // Keep unified VectorOrbitRenderer attached in Flight Map View
+                if (orbitRenderer == null && MapView.MapIsEnabled && PlanetariumCamera.Camera != null)
                     AttachMapOverlay();
+                orbitRenderer?.SyncReadyBeforeLateUpdate();
 
                 if (externalUiManaged)
                 {
-                    if (settings != null && settings.ShowFiniteBurnGhost && MapView.MapIsEnabled)
+                    bool needFb = MapView.MapIsEnabled && settings != null &&
+                                  (settings.EnableVectorOrbitLines
+                                      ? settings.FiniteBurnDisplayMode != OrbitFiniteBurnMode.Impulsive
+                                      : settings.GhostMode != FiniteBurnGhostMode.Off);
+                    if (needFb)
                         tools?.RefreshFiniteBurnIfDirty();
                 }
                 else
                 {
                     workbenchWindow?.UpdateBackgroundWork();
+                    if (MapView.MapIsEnabled && settings != null && settings.EnableVectorOrbitLines &&
+                        settings.FiniteBurnDisplayMode != OrbitFiniteBurnMode.Impulsive)
+                    {
+                        tools?.RefreshFiniteBurnIfDirty();
+                    }
                 }
+            }
+            else if (HighLogic.LoadedScene == GameScenes.TRACKSTATION)
+            {
+                // Full Vector Orbit Overhaul in Tracking Station too!
+                if (orbitRenderer == null && PlanetariumCamera.Camera != null)
+                    AttachMapOverlay();
+                orbitRenderer?.SyncReadyBeforeLateUpdate();
+            }
+            else if (OrbitSuppressionPatches.RendererReady)
+            {
+                OrbitSuppressionPatches.RendererReady = false;
             }
         }
 
@@ -277,6 +326,8 @@ namespace MoarConics
             GameEvents.onGameSceneLoadRequested.Remove(OnSceneLoadRequested);
             GameEvents.onFlightReady.Remove(OnFlightReady);
             GameEvents.onVesselChange.Remove(OnVesselChange);
+            GameEvents.onStageActivate.Remove(OnStageActivate);
+            GameEvents.onVesselWasModified.Remove(OnVesselWasModified);
             GameEvents.onGUIApplicationLauncherReady.Remove(RegisterToolbarButton);
             GameEvents.onGUIApplicationLauncherUnreadifying.Remove(UnregisterToolbarButton);
 
@@ -288,6 +339,7 @@ namespace MoarConics
             }
 
             DetachMapOverlay();
+            clickEnhancer?.Dispose();
             workbenchWindow?.Dispose();
             harmonyBridge?.Dispose();
             conicsBridge?.Dispose();

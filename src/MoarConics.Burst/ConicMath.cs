@@ -328,6 +328,170 @@ namespace MoarConics.Burst
         }
 
         /// <summary>
+        /// Evaluates OrbitFrame position directly from Eccentric Anomaly (e &lt; 1) or Hyperbolic Anomaly (e &gt; 1).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static double3 GetOrbitFramePositionFromAnomaly(in ConicOrbitData o, double anomaly)
+        {
+            double e = o.Eccentricity;
+            double b = GetSemiMinor(in o);
+
+            double rx;
+            double ry;
+            if (e < 1.0)
+            {
+                math.sincos(anomaly, out double sinE, out double cosE);
+                rx = o.SemiMajorAxis * (cosE - e);
+                ry = b * sinE;
+            }
+            else if (e > 1.0)
+            {
+                double eH = math.exp(anomaly);
+                double invEH = 1.0 / eH;
+                double sinhH = 0.5 * (eH - invEH);
+                double coshH = 0.5 * (eH + invEH);
+                rx = (-o.SemiMajorAxis) * (e - coshH);
+                ry = b * sinhH;
+            }
+            else
+            {
+                rx = 0.0;
+                ry = 0.0;
+            }
+
+            return o.FrameX * rx + o.FrameY * ry;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static double EccToBalancedParam(double E, double eSoft)
+        {
+            if (eSoft <= 1e-4)
+                return E;
+            double k = math.floor((E + PI) / TwoPI);
+            double eWrap = E - k * TwoPI;
+            math.sincos(eWrap * 0.5, out double s, out double c);
+            double aWrap = 2.0 * math.atan2(math.sqrt(1.0 + eSoft) * s, math.sqrt(1.0 - eSoft) * c);
+            return aWrap + k * TwoPI;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static double BalancedParamToEcc(double alpha, double eSoft)
+        {
+            if (eSoft <= 1e-4)
+                return alpha;
+            double k = math.floor((alpha + PI) / TwoPI);
+            double aWrap = alpha - k * TwoPI;
+            math.sincos(aWrap * 0.5, out double s, out double c);
+            double eWrap = 2.0 * math.atan2(math.sqrt(1.0 - eSoft) * s, math.sqrt(1.0 + eSoft) * c);
+            return eWrap + k * TwoPI;
+        }
+
+        /// <summary>
+        /// Samples an orbital arc [startUT..endUT] with curvature-balanced anomaly spacing:
+        /// - Ellipses (e &lt; 1): softened-eccentricity anomaly transform balancing periapsis curvature and
+        ///   apoapsis spacing so high-eccentricity transfers (e &gt; 0.96) remain silky smooth near Pe.
+        /// - Hyperbolas (e &gt;= 1): uniform Hyperbolic Anomaly spacing.
+        /// Zero allocations, Burst LLVM-12 compatible.
+        /// </summary>
+        public static unsafe int SampleOrbitArc(
+            in ConicOrbitData o,
+            double startUT,
+            double endUT,
+            double3* outPts,
+            int maxPts)
+        {
+            if (outPts == null || maxPts < 2)
+                return 0;
+
+            double span = math.max(1.0, endUT - startUT);
+            double e = o.Eccentricity;
+
+            if (e < 1.0 && !math.isinf(o.Period) && o.Period > 1e-3)
+            {
+                double t0 = GetObTAtUT(in o, startUT);
+                double E0 = SolveEccentricAnomaly(t0 * o.MeanMotion, e);
+                if (!math.isnan(E0) && !math.isinf(E0))
+                {
+                    bool fullOrbit = span >= o.Period * 0.998;
+                    double E1;
+                    if (fullOrbit)
+                    {
+                        E1 = E0 + TwoPI;
+                    }
+                    else
+                    {
+                        double t1 = GetObTAtUT(in o, endUT);
+                        double E1Raw = SolveEccentricAnomaly(t1 * o.MeanMotion, e);
+                        if (math.isnan(E1Raw) || math.isinf(E1Raw))
+                        {
+                            E1 = E0 + TwoPI * math.clamp(span / o.Period, 1e-4, 1.0);
+                        }
+                        else
+                        {
+                            double dE = (E1Raw - E0) % TwoPI;
+                            if (dE <= 1e-9)
+                                dE += TwoPI;
+                            E1 = E0 + dE;
+                        }
+                    }
+
+                    // Softened eccentricity (0.65 * e) smoothly blends uniform Eccentric Anomaly with
+                    // True Anomaly refinement near periapsis while keeping uniform apoapsis resolution.
+                    double eSoft = math.clamp(e * 0.65, 0.0, 0.88);
+                    double a0 = EccToBalancedParam(E0, eSoft);
+                    double a1 = fullOrbit ? (a0 + TwoPI) : EccToBalancedParam(E1, eSoft);
+                    double invDenom = 1.0 / (double)(maxPts - 1);
+
+                    int written = 0;
+                    for (int i = 0; i < maxPts; i++)
+                    {
+                        double frac = (double)i * invDenom;
+                        double E = BalancedParamToEcc(a0 + frac * (a1 - a0), eSoft);
+                        double3 pt = GetOrbitFramePositionFromAnomaly(in o, E);
+                        if (!math.all(math.isfinite(pt)))
+                            break;
+                        outPts[written++] = pt;
+                    }
+                    return written;
+                }
+            }
+            else if (e > 1.0)
+            {
+                double t0 = GetObTAtUT(in o, startUT);
+                double t1 = GetObTAtUT(in o, endUT);
+                double H0 = SolveEccentricAnomaly(t0 * o.MeanMotion, e);
+                double H1 = SolveEccentricAnomaly(t1 * o.MeanMotion, e);
+                if (!math.isnan(H0) && !math.isnan(H1) && !math.isinf(H0) && !math.isinf(H1) && H1 > H0 + 1e-9)
+                {
+                    double invDenom = 1.0 / (double)(maxPts - 1);
+                    int written = 0;
+                    for (int i = 0; i < maxPts; i++)
+                    {
+                        double frac = (double)i * invDenom;
+                        double H = H0 + frac * (H1 - H0);
+                        double3 pt = GetOrbitFramePositionFromAnomaly(in o, H);
+                        if (!math.all(math.isfinite(pt)))
+                            break;
+                        outPts[written++] = pt;
+                    }
+                    return written;
+                }
+            }
+
+            // Safe fallback (parabolic edge case or degenerate inputs)
+            double dt = span / (double)(maxPts - 1);
+            int fbWritten = 0;
+            for (int i = 0; i < maxPts; i++)
+            {
+                double3 pt = GetOrbitFramePositionAtUT(in o, startUT + i * dt);
+                if (!math.all(math.isfinite(pt)))
+                    break;
+                outPts[fbWritten++] = pt;
+            }
+            return fbWritten;
+        }
+
+        /// <summary>
         /// Direct-from-Eccentric-Anomaly position in celestial (OrbitFrame) space at <paramref name="UT"/>.
         /// Eliminates <c>atan2</c>, half-angle <c>sqrt</c>, and extra <c>sin/cos</c> on every call!
         /// </summary>

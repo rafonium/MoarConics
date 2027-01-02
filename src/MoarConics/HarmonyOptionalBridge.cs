@@ -37,9 +37,15 @@ namespace MoarConics
         private static FieldInfo fArrivalDate;
         private static FieldInfo fStop;
 
+        // Cached reflection members for MuMech.MechJebModuleNodeExecutor (ignition UT sync)
+        private static FieldInfo fNeIsPrincipia;
+        private static PropertyInfo pNeVessel;
+
         private Harmony harmony;
         public bool NextCloseApproachPatched { get; private set; }
         public bool MechJebPorkchopPatched { get; private set; }
+        public bool MechJebIgnitionPatched { get; private set; }
+        public bool OrbitSuppressionPatched => OrbitSuppressionPatches.PatchesInstalled;
 
         public void Install(MoarConicsSettings settings)
         {
@@ -49,6 +55,8 @@ namespace MoarConics
                 harmony = new Harmony(HarmonyId);
                 PatchNextCloseApproachTime();
                 PatchMechJebTransferCalculator();
+                PatchMechJebNodeExecutor();
+                OrbitSuppressionPatches.Install(harmony, settings);
             }
             catch (Exception ex)
             {
@@ -145,6 +153,105 @@ namespace MoarConics
             catch (Exception ex)
             {
                 Debug.LogWarning("[MoarConics] Could not soft-hook MechJeb2 TransferCalculator: " + ex.Message);
+            }
+        }
+
+        private void PatchMechJebNodeExecutor()
+        {
+            try
+            {
+                Type neType = null;
+                foreach (AssemblyLoader.LoadedAssembly loaded in AssemblyLoader.loadedAssemblies)
+                {
+                    if (loaded?.assembly == null)
+                        continue;
+                    if (string.Equals(loaded.assembly.GetName().Name, "MechJeb2", StringComparison.OrdinalIgnoreCase))
+                    {
+                        neType = loaded.assembly.GetType("MuMech.MechJebModuleNodeExecutor", throwOnError: false);
+                        break;
+                    }
+                }
+
+                if (neType == null)
+                    return;
+
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                MethodInfo calcIgn = neType.GetMethod("CalculateIgnitionUT", flags, null, Type.EmptyTypes, null);
+                if (calcIgn == null)
+                    return;
+
+                fNeIsPrincipia = neType.GetField("_isLoadedPrincipia", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                pNeVessel = neType.GetProperty("Vessel", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+
+                MethodInfo postfix = typeof(HarmonyOptionalBridge).GetMethod(
+                    nameof(NodeExecutor_CalculateIgnitionUT_Postfix),
+                    BindingFlags.NonPublic | BindingFlags.Static);
+
+                harmony.Patch(calcIgn, postfix: new HarmonyMethod(postfix));
+                MechJebIgnitionPatched = true;
+                Debug.Log("[MoarConics] Soft-hooked MechJeb2 NodeExecutor (RK4 mass-weighted ignition UT sync).");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[MoarConics] Could not soft-hook MechJeb2 NodeExecutor: " + ex.Message);
+            }
+        }
+
+        private static void NodeExecutor_CalculateIgnitionUT_Postfix(object __instance, ref double __result)
+        {
+            MoarConicsSettings cfg = activeSettings;
+            if (cfg == null || !cfg.Enabled || !cfg.SyncMechJebIgnitionTiming || __instance == null)
+                return;
+
+            try
+            {
+                if (fNeIsPrincipia != null && (bool)fNeIsPrincipia.GetValue(null))
+                    return;
+
+                Vessel v = pNeVessel != null ? pNeVessel.GetValue(__instance, null) as Vessel : FlightGlobals.ActiveVessel;
+                if (v == null || v != FlightGlobals.ActiveVessel || v.patchedConicSolver == null || v.patchedConicSolver.maneuverNodes.Count == 0)
+                    return;
+
+                ManeuverNodeTools tools = MoarConicsAddon.Instance?.Tools;
+                if (tools == null)
+                    return;
+
+                if (!tools.EvaluateFiniteBurnForNode(0, updateGhostOverlay: false, out FiniteBurnSnapshot snap))
+                    return;
+
+                double preLead = snap.Result.PreBurnTime;
+                if (double.IsNaN(preLead) || double.IsInfinity(preLead) || preLead <= 0.05)
+                    return;
+
+                ManeuverNode node0 = v.patchedConicSolver.maneuverNodes[0];
+                if (node0 == null)
+                    return;
+
+                double moarIgnUt = node0.UT - preLead;
+                if (double.IsNaN(moarIgnUt) || double.IsInfinity(moarIgnUt))
+                    return;
+
+                // Preserve engine spool-up / throttle-limit lead if MechJeb already computed an earlier ignition within 10s,
+                // otherwise align cleanly to MoarConics exact Tsiolkovsky mass-weighted BurnStartUT.
+                if (double.IsNaN(__result) || double.IsInfinity(__result) || __result <= 0.0)
+                {
+                    __result = moarIgnUt;
+                }
+                else if (__result < moarIgnUt && (moarIgnUt - __result) <= 10.0)
+                {
+                    return;
+                }
+                else
+                {
+                    double diff = Math.Abs(moarIgnUt - __result);
+                    // Only override when physically plausible (e.g. MJ2 had 0-burn or mass-averaging drift)
+                    if (diff > 0.15 && diff < Math.Max(600.0, snap.Result.TotalBurnTime * 2.0))
+                        __result = moarIgnUt;
+                }
+            }
+            catch
+            {
+                // Never disrupt MechJeb node execution
             }
         }
 
@@ -378,6 +485,7 @@ namespace MoarConics
 
         public void Dispose()
         {
+            OrbitSuppressionPatches.RestoreAllSuppressed();
             if (harmony != null)
             {
                 harmony.UnpatchAll(HarmonyId);

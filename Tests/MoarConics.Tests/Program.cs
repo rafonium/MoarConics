@@ -37,6 +37,9 @@ namespace MoarConics.Tests
             RunTest("MultiOrbitScanner_RssResonantPhasing", TestMultiOrbitScanner);
             RunTest("InteractiveLambert_SameSoiAndInterplanetary", TestInteractiveLambert);
             RunTest("FiniteBurnRK4_TsiolkovskyAndCompensation", TestFiniteBurnAndCompensate);
+            RunTest("FiniteBurnRK4_InsufficientFuelClampsInflatedBurnTime", TestFiniteBurnInsufficientFuelAndInflatedBurnTime);
+            RunTest("FiniteBurnRK4_ConfirmedImpactAndAtmosphereClassification", TestFiniteBurnImpactAndAtmoClassification);
+            RunTest("FiniteBurnRK4_MultiNodePriorStageConsumption", TestFiniteBurnMultiNodeStageConsumption);
             RunTest("PeriapsisKickSplitter_RssLowTwrWindowLocked", TestPeriapsisKickSplitter);
 
             Console.WriteLine();
@@ -795,6 +798,183 @@ namespace MoarConics.Tests
             Assert(comp.Converged != 0, $"FiniteBurn compensate failed to converge (smaErr={comp.ResidualSmaRelError:E2}, ang={comp.ResidualAngleDeg:F3} deg)");
             Assert(comp.ResidualAngleDeg < 0.25, $"Residual phase angle too high: {comp.ResidualAngleDeg:F3} deg");
             Console.WriteLine($"         (10m RSS TLI: gravLoss={fb.GravityLossDv:F1} m/s, pre={fb.PreBurnTime:F0}s/{fb.TotalBurnTime:F0}s, compErr={comp.ResidualAngleDeg:F3} deg)");
+        }
+
+        private static void TestFiniteBurnInsufficientFuelAndInflatedBurnTime()
+        {
+            // Regression test: KSP DeltaVStageInfo.stageBurnTime scales by 1/currentThrottle while burning
+            // (up to 100,000 s). When fuel is insufficient for the node, inflated BurnDurationSec must be
+            // clamped to (StartMassKg - DryMassKg) / MassFlowKgPerSec with zero phantom thrust after burnout.
+            ConicOrbitData leo = MakeOrbit(51.24, 0.0153, 6577486.69, 167.06, 27.67, 0.0, 0.0, MuEarth, EarthSoi);
+            const double g0 = 9.80665;
+            double m0 = 94394.5;
+            double mDry = 84721.0;
+            double thrustN = 4095000.0; // 7x Ulysses
+            double isp = 458.0;
+            double mdot = thrustN / (isp * g0);
+            double stageDv = isp * g0 * Math.Log(m0 / mDry); // ~485.6 m/s
+            double physDur = (m0 - mDry) / mdot;             // ~10.61 s
+
+            FiniteBurnRequest req = new FiniteBurnRequest
+            {
+                PreBurnOrbit = leo,
+                NodeUT = 0.0,
+                NodeDeltaV = new double3(0.0, 0.0, 1754.26), // exceeds available 485.6 m/s
+                BodyRadius = EarthRadius,
+                BodyMu = MuEarth,
+                BodySoi = EarthSoi,
+                SteeringMode = FiniteBurnSteeringCode.ProgradeFollow,
+                Rk4Steps = 112,
+                MaxArcPoints = 64,
+                MaxPostOrbitPoints = 96
+            };
+
+            double3* arc = stackalloc double3[64];
+            double3* postPts = stackalloc double3[96];
+
+            BurnStageSpec baseline = new BurnStageSpec
+            {
+                StartMassKg = m0,
+                DryMassKg = mDry,
+                ThrustNewtons = thrustN,
+                MassFlowKgPerSec = mdot,
+                BurnDurationSec = physDur,
+                StageDeltaV = stageDv
+            };
+            FiniteBurnBurst.SimulateFiniteBurn(in req, &baseline, 1, arc, postPts, out FiniteBurnResult fbBase);
+
+            // Feed 1%-throttle inflated burn time (100x) and KSP 100,000 s timeout burn time
+            double[] inflatedDurations = { physDur * 100.0, 100000.0 };
+            for (int k = 0; k < inflatedDurations.Length; k++)
+            {
+                BurnStageSpec corrupted = baseline;
+                corrupted.BurnDurationSec = inflatedDurations[k];
+                FiniteBurnBurst.SimulateFiniteBurn(in req, &corrupted, 1, arc, postPts, out FiniteBurnResult fbInflated);
+
+                Assert(fbInflated.FuelSufficient == 0, "Expected FuelSufficient=0 when stage dV < node dV");
+                Assert(Math.Abs(fbInflated.TotalBurnTime - physDur) < 1e-6,
+                    $"Inflated burn duration leaked into TotalBurnTime: got {fbInflated.TotalBurnTime:F2}s, expected {physDur:F2}s");
+                Assert(fbInflated.PostBurnOrbit.Eccentricity < 0.25,
+                    $"Phantom thrust caused hyperbolic escape! ecc={fbInflated.PostBurnOrbit.Eccentricity:F4}");
+                Assert(Math.Abs(fbInflated.PostBurnApA - fbBase.PostBurnApA) < 1.0,
+                    $"Post-burn ApA diverged from idle baseline: got {fbInflated.PostBurnApA:F1}m vs {fbBase.PostBurnApA:F1}m");
+            }
+            Console.WriteLine($"         (Inflated burnT 1061s & 100000s clamped to {fbBase.TotalBurnTime:F2}s, PostApA={fbBase.PostBurnApA * 0.001:F1} km, ecc={fbBase.PostBurnOrbit.Eccentricity:F4})");
+        }
+
+        private static void TestFiniteBurnImpactAndAtmoClassification()
+        {
+            const double g0 = 9.80665;
+            const double earthAtmo = 140000.0;
+            double m0 = 20000.0;
+            double mDry = 8000.0;
+            double thrustN = 400000.0;
+            double isp = 350.0;
+            double mdot = thrustN / (isp * g0);
+
+            BurnStageSpec stage = new BurnStageSpec
+            {
+                StartMassKg = m0,
+                DryMassKg = mDry,
+                ThrustNewtons = thrustN,
+                MassFlowKgPerSec = mdot,
+                BurnDurationSec = (m0 - mDry) / mdot,
+                StageDeltaV = isp * g0 * Math.Log(m0 / mDry)
+            };
+
+            double3* arc = stackalloc double3[64];
+            double3* postPts = stackalloc double3[96];
+
+            // 1. Deorbit from 200 km LEO (-200 m/s retrograde -> Pe drops below surface -> PostBurnSurface impact!)
+            ConicOrbitData leo = MakeOrbit(28.5, 0.0005, EarthRadius + 200e3, 0.0, 0.0, 0.0, 0.0, MuEarth, EarthSoi);
+            FiniteBurnRequest deorbitReq = new FiniteBurnRequest
+            {
+                PreBurnOrbit = leo,
+                NodeUT = 600.0,
+                NodeDeltaV = new double3(0.0, 0.0, -250.0),
+                BodyRadius = EarthRadius,
+                BodyAtmosphereDepth = earthAtmo,
+                BodyMu = MuEarth,
+                BodySoi = EarthSoi,
+                SteeringMode = FiniteBurnSteeringCode.HoldInertialNode,
+                Rk4Steps = 96,
+                MaxArcPoints = 64,
+                MaxPostOrbitPoints = 96
+            };
+            FiniteBurnBurst.SimulateFiniteBurn(in deorbitReq, &stage, 1, arc, postPts, out FiniteBurnResult fbImp);
+            Assert(fbImp.ImpactWarning != 0 && fbImp.ImpactKind == FiniteImpactKind.PostBurnSurface,
+                $"Expected PostBurnSurface impact, got warn={fbImp.ImpactWarning}, kind={fbImp.ImpactKind}");
+            Assert(fbImp.HasImpactPoint != 0, "Expected valid surface ImpactPos");
+            Assert(fbImp.EntersAtmosphere != 0, "Deorbit burn should also flag EntersAtmosphere");
+            double impAltErr = Math.Abs(math.length(fbImp.ImpactPos) - EarthRadius);
+            Assert(impAltErr < 2500.0, $"ImpactPos not on surface radius: err={impAltErr:F1} m");
+            double lastPostAlt = math.length(postPts[fbImp.PostOrbitPointCount - 1]) - EarthRadius;
+            Assert(Math.Abs(lastPostAlt) < 3000.0, $"Post-burn orbit should clip cleanly at surface impact: endAlt={lastPostAlt:F1} m");
+
+            // 2. Mild aerobraking (-50 m/s from 200 km LEO -> Pe ~ 30 km: EntersAtmosphere=1, ImpactWarning=0)
+            FiniteBurnRequest aeroReq = deorbitReq;
+            aeroReq.NodeDeltaV = new double3(0.0, 0.0, -50.0);
+            FiniteBurnBurst.SimulateFiniteBurn(in aeroReq, &stage, 1, arc, postPts, out FiniteBurnResult fbAero);
+            Assert(fbAero.ImpactWarning == 0, $"Aerobraking at Pe={fbAero.PostBurnPeA * 0.001:F1} km should not flag surface ImpactWarning");
+            Assert(fbAero.EntersAtmosphere != 0, $"Aerobraking at Pe={fbAero.PostBurnPeA * 0.001:F1} km should flag EntersAtmosphere");
+
+            // 3. Outbound hyperbolic trajectory whose virtual PeR < BodyRadius (already past Pe, r dot v > 0) -> NO false impact!
+            double3 rOut = new double3(EarthRadius + 1500e3, 0.0, 0.0);
+            double3 vOut = new double3(12000.0, 3500.0, 0.0); // steep outbound hyperbola whose past virtual Pe is inside Earth
+            ConicOrbitData hypOut = ConicMath.BuildOrbitFromFixedState(rOut, vOut, MuEarth, EarthSoi, 0.0);
+            Assert(hypOut.Eccentricity > 1.0 && hypOut.PeR < EarthRadius, "Test precondition: outbound hyperbola with virtual Pe < R");
+            FiniteBurnRequest hypReq = deorbitReq;
+            hypReq.PreBurnOrbit = hypOut;
+            hypReq.NodeUT = 120.0;
+            hypReq.NodeDeltaV = new double3(0.0, 0.0, 100.0);
+            FiniteBurnBurst.SimulateFiniteBurn(in hypReq, &stage, 1, arc, postPts, out FiniteBurnResult fbHyp);
+            Assert(fbHyp.ImpactWarning == 0, "Outbound hyperbolic trajectory past virtual Pe must NOT trigger false ImpactWarning!");
+            Console.WriteLine($"         (Deorbit kind={fbImp.ImpactKind} err={impAltErr:F0}m, Aero Pe={fbAero.PostBurnPeA * 0.001:F1}km atmo=1/imp=0, OutboundHyp imp=0)");
+        }
+
+        private static void TestFiniteBurnMultiNodeStageConsumption()
+        {
+            const double g0 = 9.80665;
+            // 2-stage vessel: Stage 0 = 1,000 m/s, Stage 1 = 2,000 m/s (Total = 3,000 m/s)
+            BurnStageSpec* stages = stackalloc BurnStageSpec[2];
+            double isp0 = 350.0, m0_0 = 30000.0, t0 = 300000.0;
+            double mDry0 = m0_0 * Math.Exp(-1000.0 / (isp0 * g0));
+            double mdot0 = t0 / (isp0 * g0);
+            stages[0] = new BurnStageSpec
+            {
+                StartMassKg = m0_0,
+                DryMassKg = mDry0,
+                ThrustNewtons = t0,
+                MassFlowKgPerSec = mdot0,
+                BurnDurationSec = (m0_0 - mDry0) / mdot0,
+                StageDeltaV = 1000.0
+            };
+
+            double isp1 = 450.0, m0_1 = 10000.0, t1 = 100000.0;
+            double mDry1 = m0_1 * Math.Exp(-2000.0 / (isp1 * g0));
+            double mdot1 = t1 / (isp1 * g0);
+            stages[1] = new BurnStageSpec
+            {
+                StartMassKg = m0_1,
+                DryMassKg = mDry1,
+                ThrustNewtons = t1,
+                MassFlowKgPerSec = mdot1,
+                BurnDurationSec = (m0_1 - mDry1) / mdot1,
+                StageDeltaV = 2000.0
+            };
+
+            double availBefore = FiniteBurnBurst.ComputeTotalAvailableDeltaV(stages, 2);
+            Assert(Math.Abs(availBefore - 3000.0) < 0.5, $"Expected 3000 m/s total, got {availBefore:F2}");
+
+            // Simulate Node 0 consuming 1,400 m/s (all 1,000 m/s of Stage 0 + 400 m/s of Stage 1)
+            FiniteBurnBurst.ConsumeStagesForDeltaV(stages, 2, 1400.0);
+            double availAfterNode0 = FiniteBurnBurst.ComputeTotalAvailableDeltaV(stages, 2);
+            Assert(Math.Abs(availAfterNode0 - 1600.0) < 1.0, $"Expected 1600 m/s remaining for Node 1, got {availAfterNode0:F2}");
+
+            // Node 1 requesting 1,800 m/s must now be flagged insufficient (only 1,600 m/s left!)
+            FiniteBurnBurst.ComputeDurationForDeltaV(stages, 2, 1800.0, out double ach, out bool suff);
+            Assert(!suff && Math.Abs(ach - 1600.0) < 1.0, $"Expected Node 1 short at ~1600 m/s, got suff={suff}, ach={ach:F1}");
+            Console.WriteLine($"         (2-stage 3000 m/s -> after 1400 m/s Node 0 -> {availAfterNode0:F1} m/s left for Node 1)");
         }
 
         private static void TestPeriapsisKickSplitter()

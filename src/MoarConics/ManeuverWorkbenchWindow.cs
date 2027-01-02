@@ -26,6 +26,14 @@ namespace MoarConics
         private bool stylesReady;
         private bool hasClickLock;
 
+        private GUISkin matteSkin;
+        private Texture2D texPopupBg;
+        private Texture2D texWellBg;
+        private Texture2D texSurface1;
+        private Texture2D texSurface2;
+        private Texture2D texAccentFill;
+        private Texture2D texAccent;
+
         private GUIStyle boldLabel;
         private GUIStyle mutedLabel;
         private GUIStyle accentLabel;
@@ -82,8 +90,11 @@ namespace MoarConics
 
         public void UpdateBackgroundWork()
         {
-            // Only compute Arrival Telemetry / Finite Burn RK4 when Workbench is open OR Finite Burn Ghost is displayed in Map View
-            bool needFiniteBurn = settings.ShowFiniteBurnGhost && (MapView.MapIsEnabled || (settings.ShowWorkbenchWindow && activeTab == 3));
+            tools.ForceShowGhostFromUi = settings.ShowWorkbenchWindow && activeTab == 3;
+            tools.ActiveGhostNodeIndex = tools.SelectedNodeIndex;
+
+            bool needFiniteBurn = (settings.GhostMode != FiniteBurnGhostMode.Off && MapView.MapIsEnabled) ||
+                                  (settings.ShowWorkbenchWindow && activeTab == 3);
             if (needFiniteBurn)
                 tools.RefreshFiniteBurnIfDirty();
 
@@ -101,12 +112,15 @@ namespace MoarConics
 
             EnsureStyles();
 
+            GUISkin prevSkin = GUI.skin;
+            GUI.skin = matteSkin;
             windowRect = GUILayout.Window(
                 WindowId,
                 windowRect,
                 DrawWindow,
                 "MoarConics — Maneuver Workbench (Alt+Shift+M)",
-                HighLogic.Skin.window);
+                matteSkin.window);
+            GUI.skin = prevSkin;
 
             // Prevent mouse clicks inside Workbench from clicking through onto Map View orbit lines/nodes
             Vector2 mousePos = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
@@ -137,26 +151,90 @@ namespace MoarConics
             hasClickLock = false;
         }
 
+        private static Texture2D MakeSolidTex(Color c)
+        {
+            var t = new Texture2D(1, 1, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+            t.SetPixel(0, 0, c);
+            t.Apply();
+            return t;
+        }
+
         private void EnsureStyles()
         {
             if (stylesReady)
                 return;
 
-            boldLabel = new GUIStyle(HighLogic.Skin.label) { fontStyle = FontStyle.Bold };
-            mutedLabel = new GUIStyle(HighLogic.Skin.label) { fontSize = 11 };
-            mutedLabel.normal.textColor = new Color(0.76f, 0.80f, 0.84f);
+            texPopupBg = MakeSolidTex(new Color(0.055f, 0.071f, 0.094f, 0.97f));
+            texWellBg = MakeSolidTex(new Color(0.020f, 0.027f, 0.039f, 1.00f));
+            texSurface1 = MakeSolidTex(new Color(0.075f, 0.094f, 0.133f, 1.00f));
+            texSurface2 = MakeSolidTex(new Color(0.110f, 0.141f, 0.196f, 1.00f));
+            texAccentFill = MakeSolidTex(new Color(0.088f, 0.215f, 0.295f, 1.00f));
+            texAccent = MakeSolidTex(new Color(0.220f, 0.741f, 0.973f, 1.00f));
 
-            accentLabel = new GUIStyle(HighLogic.Skin.label) { fontStyle = FontStyle.Bold };
-            accentLabel.normal.textColor = new Color(0.45f, 0.94f, 0.62f);
+            Color fg = new Color(0.957f, 0.969f, 0.980f, 1f);
+            Color fg2 = new Color(0.780f, 0.820f, 0.875f, 1f);
+            Color accent = new Color(0.220f, 0.741f, 0.973f, 1f);
 
-            warnLabel = new GUIStyle(HighLogic.Skin.label) { fontStyle = FontStyle.Bold };
-            warnLabel.normal.textColor = new Color(1.0f, 0.62f, 0.30f);
+            matteSkin = UnityEngine.Object.Instantiate(HighLogic.Skin);
+            matteSkin.hideFlags = HideFlags.HideAndDontSave;
 
-            monoLabel = new GUIStyle(HighLogic.Skin.label) { fontSize = 11, wordWrap = false };
+            matteSkin.window = new GUIStyle(HighLogic.Skin.window) { border = new RectOffset(0, 0, 0, 0) };
+            matteSkin.window.normal.background = texPopupBg;
+            matteSkin.window.onNormal.background = texPopupBg;
+            matteSkin.window.normal.textColor = fg;
+            matteSkin.window.onNormal.textColor = fg;
 
-            activeTabBtn = new GUIStyle(HighLogic.Skin.button) { fontStyle = FontStyle.Bold };
-            activeTabBtn.normal.textColor = new Color(0.45f, 0.94f, 0.62f);
-            inactiveTabBtn = new GUIStyle(HighLogic.Skin.button);
+            matteSkin.box = new GUIStyle(HighLogic.Skin.box) { border = new RectOffset(0, 0, 0, 0) };
+            matteSkin.box.normal.background = texWellBg;
+            matteSkin.box.normal.textColor = fg2;
+
+            matteSkin.button = new GUIStyle(HighLogic.Skin.button) { border = new RectOffset(0, 0, 0, 0) };
+            matteSkin.button.normal.background = texSurface1;
+            matteSkin.button.hover.background = texSurface2;
+            matteSkin.button.active.background = texAccentFill;
+            matteSkin.button.onNormal.background = texAccentFill;
+            matteSkin.button.onHover.background = texAccentFill;
+            matteSkin.button.normal.textColor = fg2;
+            matteSkin.button.hover.textColor = fg;
+            matteSkin.button.active.textColor = fg;
+
+            matteSkin.textField = new GUIStyle(HighLogic.Skin.textField) { border = new RectOffset(0, 0, 0, 0) };
+            matteSkin.textField.normal.background = texWellBg;
+            matteSkin.textField.hover.background = texWellBg;
+            matteSkin.textField.focused.background = texSurface1;
+            matteSkin.textField.active.background = texSurface1;
+            matteSkin.textField.normal.textColor = fg;
+            matteSkin.textField.focused.textColor = accent;
+
+            matteSkin.horizontalSlider = new GUIStyle(HighLogic.Skin.horizontalSlider) { border = new RectOffset(0, 0, 0, 0) };
+            matteSkin.horizontalSlider.normal.background = texWellBg;
+            matteSkin.horizontalSliderThumb = new GUIStyle(HighLogic.Skin.horizontalSliderThumb) { border = new RectOffset(0, 0, 0, 0) };
+            matteSkin.horizontalSliderThumb.normal.background = texAccent;
+            matteSkin.horizontalSliderThumb.hover.background = texAccent;
+            matteSkin.horizontalSliderThumb.active.background = texAccent;
+
+            matteSkin.label = new GUIStyle(HighLogic.Skin.label);
+            matteSkin.label.normal.textColor = fg2;
+
+            boldLabel = new GUIStyle(matteSkin.label) { fontStyle = FontStyle.Bold };
+            boldLabel.normal.textColor = fg;
+            mutedLabel = new GUIStyle(matteSkin.label) { fontSize = 11 };
+            mutedLabel.normal.textColor = new Color(0.56f, 0.62f, 0.70f);
+
+            accentLabel = new GUIStyle(matteSkin.label) { fontStyle = FontStyle.Bold };
+            accentLabel.normal.textColor = new Color(0.133f, 0.773f, 0.369f);
+
+            warnLabel = new GUIStyle(matteSkin.label) { fontStyle = FontStyle.Bold };
+            warnLabel.normal.textColor = new Color(0.961f, 0.620f, 0.043f);
+
+            monoLabel = new GUIStyle(matteSkin.label) { fontSize = 11, wordWrap = false };
+
+            activeTabBtn = new GUIStyle(matteSkin.button) { fontStyle = FontStyle.Bold };
+            activeTabBtn.normal.background = texAccentFill;
+            activeTabBtn.hover.background = texAccentFill;
+            activeTabBtn.normal.textColor = accent;
+            activeTabBtn.hover.textColor = fg;
+            inactiveTabBtn = new GUIStyle(matteSkin.button);
 
             stylesReady = true;
         }
@@ -560,7 +638,13 @@ namespace MoarConics
             GUILayout.Label("Multi-Stage RK4 Finite-Burn Simulator", boldLabel);
 
             GUILayout.BeginHorizontal();
-            settings.ShowFiniteBurnGhost = GUILayout.Toggle(settings.ShowFiniteBurnGhost, " Show Map Ghost Ribbon");
+            GUILayout.Label("Map Ghost:", mutedLabel, GUILayout.Width(68f));
+            if (GUILayout.Button("Auto", settings.GhostMode == FiniteBurnGhostMode.Auto ? activeTabBtn : inactiveTabBtn))
+                settings.GhostMode = FiniteBurnGhostMode.Auto;
+            if (GUILayout.Button("Always", settings.GhostMode == FiniteBurnGhostMode.Always ? activeTabBtn : inactiveTabBtn))
+                settings.GhostMode = FiniteBurnGhostMode.Always;
+            if (GUILayout.Button("Off", settings.GhostMode == FiniteBurnGhostMode.Off ? activeTabBtn : inactiveTabBtn))
+                settings.GhostMode = FiniteBurnGhostMode.Off;
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();

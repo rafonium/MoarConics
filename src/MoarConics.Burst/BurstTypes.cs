@@ -411,12 +411,20 @@ namespace MoarConics.Burst
         public double NodeUT;
         public double3 NodeDeltaV;         // KSP ManeuverNode.DeltaV = (RadialOut, Normal, Prograde)
         public double BodyRadius;
+        public double BodyAtmosphereDepth; // 0 if airless
         public double BodyMu;
         public double BodySoi;
         public int SteeringMode;           // FiniteBurnSteeringCode
         public int Rk4Steps;               // e.g. 96..160
         public int MaxArcPoints;
         public int MaxPostOrbitPoints;
+    }
+
+    public static class FiniteImpactKind
+    {
+        public const byte None = 0;
+        public const byte PostBurnSurface = 1;
+        public const byte BurnArcSurface = 2;
     }
 
     /// <summary>
@@ -433,14 +441,21 @@ namespace MoarConics.Burst
         public double ActualDeltaVApplied;
         public double PostBurnPeA;
         public double PostBurnApA;
+        public double MinArcAltitude;
         public double BurnStartUT;
         public double BurnEndUT;
+        public double3 BurnoutPos;         // Exact OrbitFrame position at engine cutoff
+        public double3 ImpactPos;          // Exact OrbitFrame surface intersection when HasImpactPoint != 0
         public int ArcPointCount;
         public int PostOrbitPointCount;
         public byte FuelSufficient;
-        public byte ImpactWarning;
+        public byte ImpactWarning;         // 1 if confirmed surface impact (burn arc or inbound post-burn conic)
+        public byte ImpactKind;            // FiniteImpactKind
+        public byte HasImpactPoint;
+        public byte EntersAtmosphere;
         public byte Pad0;
         public byte Pad1;
+        public byte Pad2;
     }
 
     /// <summary>

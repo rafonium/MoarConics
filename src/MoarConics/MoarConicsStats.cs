@@ -43,10 +43,20 @@ namespace MoarConics
         public static long FiniteBurnRuns;
         public static long LastFiniteBurnTicks;
 
+        // Live Vector Orbit Renderer telemetry (0 overhead when steady; updated only on actual mesh rebuild)
+        public static bool OrbitRendererActive;
+        public static int OrbitDrawCalls;
+        public static int OrbitRenderedCount;
+        public static int OrbitCulledCount;
+        public static int OrbitVertexCount;
+        public static long OrbitLastRebuildTicks;
+        public static long OrbitTotalRebuilds;
+
         public static double LastPorkchopMs => LastPorkchopTicks * 1_000.0 / Stopwatch.Frequency;
         public static double LastOptimizerMs => LastOptimizerTicks * 1_000.0 / Stopwatch.Frequency;
         public static double LastScanMs => LastScanTicks * 1_000.0 / Stopwatch.Frequency;
         public static double LastFiniteBurnMs => LastFiniteBurnTicks * 1_000.0 / Stopwatch.Frequency;
+        public static double OrbitLastRebuildMs => OrbitLastRebuildTicks * 1_000.0 / Stopwatch.Frequency;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void RecordBurst(ref TimingMetric metric, long startTimestamp)
@@ -87,6 +97,8 @@ namespace MoarConics
             LastScanTicks = 0;
             FiniteBurnRuns = 0;
             LastFiniteBurnTicks = 0;
+            OrbitTotalRebuilds = 0;
+            OrbitLastRebuildTicks = 0;
         }
     }
 }

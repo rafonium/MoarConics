@@ -180,6 +180,60 @@ namespace MoarConics.Burst
         // ==================== BURN TIMING & STAGE PROPULSION ====================
 
         /// <summary>
+        /// Returns physically valid full-thrust burn duration for a stage, strictly capped by
+        /// propellant mass / mass-flow so an inflated <see cref="BurnStageSpec.BurnDurationSec"/>
+        /// can never produce phantom thrust after propellant depletion.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static double GetEffectiveStageBurnDuration(in BurnStageSpec st)
+        {
+            if (st.ThrustNewtons <= 0.0 || st.StartMassKg <= 0.0 || (st.BurnDurationSec <= 0.0 && st.StageDeltaV <= 0.0))
+                return 0.0;
+
+            double dur = math.max(0.0, st.BurnDurationSec);
+            if (st.MassFlowKgPerSec > 0.0)
+            {
+                double propMass = math.max(0.0, st.StartMassKg - math.max(0.0, st.DryMassKg));
+                double physMaxDur = propMass / st.MassFlowKgPerSec;
+                if (dur <= 0.0 || dur > physMaxDur)
+                    dur = physMaxDur;
+            }
+            return dur;
+        }
+
+        /// <summary>
+        /// Computes total physically achievable vacuum delta-v across all remaining stages.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static double ComputeTotalAvailableDeltaV(BurnStageSpec* stages, int stageCount)
+        {
+            if (stages == null || stageCount <= 0)
+                return 0.0;
+
+            double total = 0.0;
+            for (int i = 0; i < stageCount; i++)
+            {
+                BurnStageSpec st = stages[i];
+                double effDur = GetEffectiveStageBurnDuration(in st);
+                if (effDur <= 0.0)
+                    continue;
+
+                double stageDv = st.StageDeltaV;
+                if (st.MassFlowKgPerSec > 0.0)
+                {
+                    double ve = st.ThrustNewtons / st.MassFlowKgPerSec;
+                    double mEndStage = math.max(1e-6, st.StartMassKg - st.MassFlowKgPerSec * effDur);
+                    double physDv = ve * math.log(st.StartMassKg / mEndStage);
+                    if (stageDv <= 0.0 || stageDv > physDv)
+                        stageDv = physDv;
+                }
+                if (stageDv > 0.0)
+                    total += stageDv;
+            }
+            return total;
+        }
+
+        /// <summary>
         /// Computes exact multi-stage Tsiolkovsky duration for <paramref name="targetDv"/>.
         /// Returns total burn time in seconds and writes actual achievable dV.
         /// </summary>
@@ -205,10 +259,19 @@ namespace MoarConics.Burst
             for (int i = 0; i < stageCount; i++)
             {
                 BurnStageSpec st = stages[i];
-                if (st.ThrustNewtons <= 0.0 || st.StartMassKg <= 0.0)
+                double effDur = GetEffectiveStageBurnDuration(in st);
+                if (effDur <= 0.0)
                     continue;
 
                 double stageDv = st.StageDeltaV;
+                if (st.MassFlowKgPerSec > 0.0)
+                {
+                    double ve = st.ThrustNewtons / st.MassFlowKgPerSec;
+                    double mEndStage = math.max(1e-6, st.StartMassKg - st.MassFlowKgPerSec * effDur);
+                    double physDv = ve * math.log(st.StartMassKg / mEndStage);
+                    if (stageDv <= 0.0 || stageDv > physDv)
+                        stageDv = physDv;
+                }
                 if (stageDv <= 0.0)
                     continue;
 
@@ -218,19 +281,19 @@ namespace MoarConics.Burst
                     {
                         double ve = st.ThrustNewtons / st.MassFlowKgPerSec;
                         double mEnd = st.StartMassKg * math.exp(-remDv / ve);
-                        double dt = (st.StartMassKg - mEnd) / st.MassFlowKgPerSec;
-                        totalT += math.max(0.0, dt);
+                        double dt = math.clamp((st.StartMassKg - mEnd) / st.MassFlowKgPerSec, 0.0, effDur);
+                        totalT += dt;
                     }
                     else
                     {
-                        totalT += remDv / (st.ThrustNewtons / st.StartMassKg);
+                        totalT += math.min(effDur, remDv / (st.ThrustNewtons / st.StartMassKg));
                     }
                     achievedDv = targetDv;
                     sufficient = true;
                     return totalT;
                 }
 
-                totalT += math.max(0.0, st.BurnDurationSec);
+                totalT += effDur;
                 achievedDv += stageDv;
                 remDv -= stageDv;
             }
@@ -246,13 +309,14 @@ namespace MoarConics.Burst
             for (int i = 0; i < stageCount; i++)
             {
                 BurnStageSpec st = stages[i];
-                if (st.ThrustNewtons <= 0.0 || st.BurnDurationSec <= 0.0 || st.StartMassKg <= 0.0)
+                double effDur = GetEffectiveStageBurnDuration(in st);
+                if (effDur <= 0.0)
                     continue;
 
-                double tEnd = tCursor + st.BurnDurationSec;
-                if (elapsedSec <= tEnd || i == stageCount - 1)
+                double tEnd = tCursor + effDur;
+                if (elapsedSec <= tEnd + 1e-6)
                 {
-                    double localT = math.clamp(elapsedSec - tCursor, 0.0, st.BurnDurationSec);
+                    double localT = math.clamp(elapsedSec - tCursor, 0.0, effDur);
                     double mass = math.max(st.DryMassKg, st.StartMassKg - st.MassFlowKgPerSec * localT);
                     return mass > 0.0 ? (st.ThrustNewtons / mass) : 0.0;
                 }
@@ -348,11 +412,15 @@ namespace MoarConics.Burst
                 outArcPoints[arcCount++] = pos;
 
             double minR2 = math.lengthsq(pos);
-            double bodyR2 = req.BodyRadius * req.BodyRadius;
+            double bodyR = math.max(1.0, req.BodyRadius);
+            double bodyR2 = bodyR * bodyR;
+            bool hitArcSurface = minR2 < bodyR2;
+            double3 arcImpactPos = hitArcSurface ? (ConicMath.SafeNormalize(pos) * bodyR) : double3.zero;
 
             double t = 0.0;
             for (int i = 0; i < steps; i++)
             {
+                double3 prevPos = pos;
                 double3 k1r = vel;
                 double3 k1v = ComputeAccel(pos, vel, t, req.BodyMu, req.SteeringMode, nodeDirFrac, inertialDir, stages, stageCount);
 
@@ -379,6 +447,16 @@ namespace MoarConics.Burst
                 if (r2 < minR2)
                     minR2 = r2;
 
+                if (!hitArcSurface && r2 < bodyR2)
+                {
+                    hitArcSurface = true;
+                    double rPrev = math.length(prevPos);
+                    double rCur = math.sqrt(math.max(1.0, r2));
+                    double denom = math.max(1e-6, rPrev - rCur);
+                    double frac = math.clamp((rPrev - bodyR) / denom, 0.0, 1.0);
+                    arcImpactPos = math.lerp(prevPos, pos, frac);
+                }
+
                 if (recordArc && arcCount < arcCap)
                 {
                     int targetIdx = (int)((long)(i + 1) * (arcCap - 1) / steps);
@@ -387,14 +465,70 @@ namespace MoarConics.Burst
                 }
             }
 
-            res.ImpactWarning = minR2 < bodyR2 ? (byte)1 : (byte)0;
+            double minArcR = math.sqrt(math.max(0.0, minR2));
+            res.MinArcAltitude = minArcR - bodyR;
+            res.BurnoutPos = pos;
             res.ArcPointCount = arcCount;
 
             res.PostBurnOrbit = ConicMath.BuildOrbitFromFixedState(pos, vel, req.BodyMu, req.BodySoi, res.BurnEndUT);
-            res.PostBurnPeA = res.PostBurnOrbit.PeR - req.BodyRadius;
+            res.PostBurnPeA = res.PostBurnOrbit.PeR - bodyR;
             res.PostBurnApA = res.PostBurnOrbit.Eccentricity < 1.0
-                ? (res.PostBurnOrbit.ApR - req.BodyRadius)
+                ? (res.PostBurnOrbit.ApR - bodyR)
                 : double.PositiveInfinity;
+
+            // Confirm whether the post-burn conic actually descends through periapsis (and hits surface / atmo)
+            // before escaping SOI. An outbound hyperbolic trajectory with PeR < BodyRadius has already passed Pe.
+            ConicOrbitData post = res.PostBurnOrbit;
+            bool closedInsideSoi = post.Eccentricity < 1.0 && post.ApR <= req.BodySoi;
+            bool inboundAtBurnout = math.dot(pos, vel) < 0.0;
+            bool willPassPostPe = closedInsideSoi || inboundAtBurnout;
+
+            double postImpactDt = -1.0;
+            if (hitArcSurface)
+            {
+                res.ImpactWarning = 1;
+                res.ImpactKind = FiniteImpactKind.BurnArcSurface;
+                res.ImpactPos = arcImpactPos;
+                res.HasImpactPoint = 1;
+            }
+            else if (willPassPostPe && post.PeR < bodyR)
+            {
+                res.ImpactWarning = 1;
+                res.ImpactKind = FiniteImpactKind.PostBurnSurface;
+                double rBurnout = math.length(pos);
+                if (rBurnout <= bodyR)
+                {
+                    res.ImpactPos = pos;
+                    res.HasImpactPoint = 1;
+                    postImpactDt = 0.0;
+                }
+                else if (post.Eccentricity > 1e-6)
+                {
+                    double taSurface = ConicMath.TrueAnomalyAtRadius(in post, bodyR);
+                    // Inbound crossing occurs at negative true anomaly (-taSurface)
+                    double taImpact = -taSurface;
+                    double dtImpact = ConicMath.GetDTforTrueAnomalyAtUT(in post, taImpact, res.BurnEndUT);
+                    if (post.Eccentricity < 1.0 && dtImpact < 0.0)
+                        dtImpact += post.Period;
+                    if (dtImpact > 0.0 && math.isfinite(dtImpact))
+                    {
+                        postImpactDt = dtImpact;
+                        res.ImpactPos = ConicMath.GetOrbitFramePositionAtUT(in post, res.BurnEndUT + dtImpact);
+                        res.HasImpactPoint = 1;
+                    }
+                    else
+                    {
+                        res.ImpactPos = ConicMath.GetOrbitFramePositionFromTrueAnomaly(in post, taImpact);
+                        res.HasImpactPoint = 1;
+                    }
+                }
+            }
+
+            double atmoR = bodyR + math.max(0.0, req.BodyAtmosphereDepth);
+            res.EntersAtmosphere = (req.BodyAtmosphereDepth > 1.0 &&
+                (minArcR < atmoR || (willPassPostPe && post.PeR < atmoR)))
+                ? (byte)1
+                : (byte)0;
 
             // Compute effective gravity/steering loss vs impulsive burn at NodeUT
             double rNodeMag = math.length(rNode);
@@ -411,20 +545,24 @@ namespace MoarConics.Burst
                 res.GravityLossDv = 0.0;
             }
 
-            // Sample post-burn finite orbit points for Map View ghost line
+            // Sample post-burn finite orbit points using curvature-balanced anomaly spacing
+            // (eliminates polygonal periapsis chords on high-eccentricity RSS transfers!)
             if (outPostOrbitPoints != null && req.MaxPostOrbitPoints >= 8)
             {
                 int nPts = req.MaxPostOrbitPoints;
-                ConicOrbitData post = res.PostBurnOrbit;
                 double tStart = res.BurnEndUT;
                 double tEnd;
-                if (post.Eccentricity < 1.0 && post.ApR <= req.BodySoi)
+                if (postImpactDt > 1.0)
+                {
+                    tEnd = tStart + postImpactDt;
+                }
+                else if (closedInsideSoi)
                 {
                     tEnd = tStart + post.Period;
                 }
                 else
                 {
-                    double targetR = math.isinf(req.BodySoi) ? math.max(math.length(pos) * 5.0, req.BodyRadius * 20.0) : req.BodySoi;
+                    double targetR = math.isinf(req.BodySoi) ? math.max(math.length(pos) * 5.0, bodyR * 20.0) : req.BodySoi;
                     double taExit = ConicMath.TrueAnomalyAtRadius(in post, targetR);
                     double dtExit = ConicMath.GetDTforTrueAnomaly(in post, taExit, 0.0);
                     if (dtExit <= 0.0 || !math.isfinite(dtExit))
@@ -432,13 +570,7 @@ namespace MoarConics.Burst
                     tEnd = tStart + dtExit;
                 }
 
-                double span = math.max(1.0, tEnd - tStart);
-                for (int i = 0; i < nPts; i++)
-                {
-                    double frac = (double)i / (double)(nPts - 1);
-                    outPostOrbitPoints[i] = ConicMath.GetOrbitFramePositionAtUT(in post, tStart + frac * span);
-                }
-                res.PostOrbitPointCount = nPts;
+                res.PostOrbitPointCount = ConicMath.SampleOrbitArc(in post, tStart, tEnd, outPostOrbitPoints, nPts);
             }
         }
 
@@ -690,14 +822,15 @@ namespace MoarConics.Burst
             return K;
         }
 
-        private static double ConsumeStagesForDeltaV(BurnStageSpec* stages, int stageCount, double targetDv)
+        public static double ConsumeStagesForDeltaV(BurnStageSpec* stages, int stageCount, double targetDv)
         {
             double remDv = targetDv;
             double totalT = 0.0;
             for (int i = 0; i < stageCount && remDv > 1e-9; i++)
             {
                 ref BurnStageSpec st = ref stages[i];
-                if (st.ThrustNewtons <= 0.0 || st.StageDeltaV <= 1e-9 || st.StartMassKg <= 0.0)
+                double effDur = GetEffectiveStageBurnDuration(in st);
+                if (effDur <= 0.0 || st.StageDeltaV <= 1e-9)
                     continue;
 
                 if (st.StageDeltaV >= remDv)
@@ -706,23 +839,24 @@ namespace MoarConics.Burst
                     {
                         double ve = st.ThrustNewtons / st.MassFlowKgPerSec;
                         double mEnd = st.StartMassKg * math.exp(-remDv / ve);
-                        double dt = math.max(0.0, (st.StartMassKg - mEnd) / st.MassFlowKgPerSec);
+                        double dt = math.clamp((st.StartMassKg - mEnd) / st.MassFlowKgPerSec, 0.0, effDur);
                         totalT += dt;
-                        st.StartMassKg = mEnd;
-                        st.BurnDurationSec = math.max(0.0, st.BurnDurationSec - dt);
+                        st.StartMassKg = math.max(st.DryMassKg, mEnd);
+                        st.BurnDurationSec = math.max(0.0, effDur - dt);
                     }
                     else
                     {
-                        double dt = remDv / (st.ThrustNewtons / st.StartMassKg);
+                        double dt = math.min(effDur, remDv / (st.ThrustNewtons / st.StartMassKg));
                         totalT += dt;
-                        st.BurnDurationSec = math.max(0.0, st.BurnDurationSec - dt);
+                        st.BurnDurationSec = math.max(0.0, effDur - dt);
                     }
                     st.StageDeltaV -= remDv;
                     return totalT;
                 }
 
-                totalT += st.BurnDurationSec;
+                totalT += effDur;
                 remDv -= st.StageDeltaV;
+                st.StartMassKg = st.DryMassKg;
                 st.StageDeltaV = 0.0;
                 st.BurnDurationSec = 0.0;
             }
